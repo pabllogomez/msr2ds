@@ -80,6 +80,7 @@ void PlayerSettings::Load(const std::string& path) {
     flag("discord_presence", discord_presence);
     flag("achievements", achievements);
     flag("achievement_notices", achievement_notices);
+    flag("achievement_sound", achievement_sound);
     flag("original_3ds", original_3ds);
     flag("custom_video", custom_video);
     custom_resolution = std::clamp(static_cast<int>(file.Number("General", "custom_resolution", custom_resolution)), 0, 10);
@@ -142,6 +143,7 @@ void PlayerSettings::Save(const std::string& path) const {
     flag("discord_presence", discord_presence);
     flag("achievements", achievements);
     flag("achievement_notices", achievement_notices);
+    flag("achievement_sound", achievement_sound);
     flag("original_3ds", original_3ds);
     flag("custom_video", custom_video);
     number("custom_resolution", custom_resolution);

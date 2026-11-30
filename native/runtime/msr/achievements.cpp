@@ -11,7 +11,12 @@
 //   over the old one), so closing the game loses none.
 // - The notice: the overlay draws the newest unlock's name and description in the top right corner for a few seconds,
 //   over the game and below the menu, when the player's "Achievement notices" setting has it.
+// - The sound: a short two-note chime made here (no file: nothing from the game or anywhere else), added to the game's
+//   own audio output (dsp.c's callback), so it follows the Volume setting and --mute; the "Achievement sound" setting.
+// - The list: the Game tab shows every achievement, locked or unlocked (with when), in the game and in the launcher,
+//   whose process reads achievements.ini again while the list is open (the game's process writes it).
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <chrono>
 #include <cmath>
@@ -57,15 +62,24 @@ constexpr u32 KeysFrom = 0x708000, KeysTo = 0x70A000;
 constexpr u32 Cheats = C::InfiniteEnergy | C::InfiniteMissiles | C::InfiniteAeion;
 constexpr double NoticeSeconds = 5.0;
 
-// Main thread only (start and tick)
+// The list and what is unlocked: written by the main thread (start, tick) under `lock`, read by the menu under it
 std::vector<A::Achievement> list;
 std::set<std::string> unlocked;
+std::map<std::string, std::string> unlocked_when;   // id -> "2026-11-30 18:20:00", as achievements.ini keeps it
+// Main thread only (start and tick)
 std::map<std::string, u32> keys;   // item name -> its key global, once found
 std::string progress;              // achievements.ini; "" when there is no settings file
 bool started = false, scanned = false, cheat_noted = false;
+double loaded = -1.0;              // when the list and progress were last read (the launcher reads them again)
 
-std::mutex lock;   // the scenario (the file system's thread) and the notices (the overlay's)
+std::mutex lock;   // the list and progress (above), the scenario (the file system's thread), the notices (the overlay's)
 std::string scenario;
+
+// The chime: mono samples at the DSP's rate (dsp.c, 32728 Hz), made at the start; chime_at the next one to play, -1
+// when none plays (the audio thread advances it, an unlock sets it to 0)
+constexpr int ChimeRate = 32728;
+std::vector<std::int16_t> chime;
+std::atomic<int> chime_at{-1};
 struct Notice {
     std::string category, name, description;
 };
@@ -126,13 +140,18 @@ std::string ReadFile(const std::string& path) {
     return text.str();
 }
 
-void Unlock(const A::Achievement& a, bool notice) {
-    unlocked.insert(a.id);
+void Unlock(const A::Achievement& a, bool notice, bool sound) {
+    char when[32];
+    const std::time_t t = std::time(nullptr);
+    std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", std::localtime(&t));
+    {
+        std::scoped_lock hold{lock};
+        unlocked.insert(a.id);
+        unlocked_when[a.id] = when;
+    }
     std::fprintf(stderr, "achievements: unlocked %s (%s)\n", a.id.c_str(), a.name.c_str());
+    if (sound && !chime.empty()) chime_at.store(0, std::memory_order_release);
     if (!progress.empty()) {
-        char when[32];
-        const std::time_t t = std::time(nullptr);
-        std::strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", std::localtime(&t));
         MsrIni::File file(progress);
         file.SetString("unlocked", a.id, when);
         if (!file.Save()) std::fprintf(stderr, "achievements: could not write %s\n", progress.c_str());
@@ -202,26 +221,64 @@ void DrawBadge(ImDrawList* draw, ImVec2 c, float r, const std::string& category,
     default: draw->AddCircleFilled(c, m * .4f, ink); break;
     }
 }
-} // namespace
+// Two soft bell notes a fifth apart, each a sine with a little of its octave, a quick attack and a slow fade: 0.8 s
+void MakeChime() {
+    struct Note {
+        float start, hz;
+    };
+    constexpr Note Notes[] = {{0.f, 784.f}, {.11f, 1174.7f}};
+    constexpr float Seconds = .8f, Peak = 5000.f, Pi = 3.14159265f;
+    chime.assign(static_cast<std::size_t>(Seconds * ChimeRate), 0);
+    for (std::size_t i = 0; i < chime.size(); ++i) {
+        const float t = static_cast<float>(i) / ChimeRate;
+        float v = 0.f;
+        for (const Note& n : Notes) {
+            const float u = t - n.start;
+            if (u < 0.f) continue;
+            const float envelope = std::min(u / .005f, 1.f) * std::exp(-u / .18f);
+            v += envelope * (std::sin(2.f * Pi * n.hz * u) + .3f * std::sin(4.f * Pi * n.hz * u)) / 1.3f;
+        }
+        chime[i] = static_cast<std::int16_t>(std::clamp(v * Peak, -32767.f, 32767.f));
+    }
+}
 
-extern "C" void msr_achievements_start(void) {
+// The list (the player's achievements.txt beside settings.ini, else the built-in one) and the progress
+// (achievements.ini there); log: say what was read (the game's start), not again each time the launcher reads it
+void Load(bool log) {
     const std::string folder = Folder(msr_settings_file());
     std::string text = folder.empty() ? std::string() : ReadFile(folder + "achievements.txt");
     const bool own = !text.empty();
     if (!own) text = BuiltIn;
     std::vector<std::string> errors;
-    list = A::Parse(text, &errors);
-    for (const std::string& e : errors)
-        std::fprintf(stderr, "achievements: %s, %s\n", own ? "achievements.txt" : "the built-in list", e.c_str());
-    if (!folder.empty()) {
-        progress = folder + "achievements.ini";
+    std::vector<A::Achievement> read = A::Parse(text, &errors);
+    if (log)
+        for (const std::string& e : errors)
+            std::fprintf(stderr, "achievements: %s, %s\n", own ? "achievements.txt" : "the built-in list", e.c_str());
+    std::set<std::string> done;
+    std::map<std::string, std::string> when;
+    progress = folder.empty() ? std::string() : folder + "achievements.ini";
+    if (!progress.empty()) {
         const MsrIni::File file(progress);
-        for (const A::Achievement& a : list)
-            if (file.Raw("unlocked", a.id)) unlocked.insert(a.id);
+        for (const A::Achievement& a : read)
+            if (file.Raw("unlocked", a.id)) done.insert(a.id), when[a.id] = file.String("unlocked", a.id, "");
     }
+    {
+        std::scoped_lock hold{lock};
+        list = std::move(read);
+        unlocked = std::move(done);
+        unlocked_when = std::move(when);
+    }
+    loaded = Now();
+    if (log)
+        std::fprintf(stderr, "achievements: %zu in the %s list, %zu unlocked (%s)\n", list.size(), own ? "player's" : "built-in",
+                     unlocked.size(), MSR::GetOverlay().GetPlayerSettings().achievements ? "on" : "off");
+}
+} // namespace
+
+extern "C" void msr_achievements_start(void) {
+    Load(true);
+    MakeChime();
     started = true;
-    std::fprintf(stderr, "achievements: %zu in the %s list, %zu unlocked (%s)\n", list.size(), own ? "player's" : "built-in",
-                 unlocked.size(), MSR::GetOverlay().GetPlayerSettings().achievements ? "on" : "off");
 }
 
 extern "C" void msr_achievements_scenario(const char* path) {
@@ -255,7 +312,7 @@ extern "C" void msr_achievements_tick(void) {
     }
     for (const std::string& id : A::Evaluate(list, now, unlocked)) {
         const auto a = std::find_if(list.begin(), list.end(), [&id](const A::Achievement& x) { return x.id == id; });
-        Unlock(*a, settings.achievement_notices);
+        Unlock(*a, settings.achievement_notices, settings.achievement_sound);
     }
 }
 
@@ -292,4 +349,66 @@ extern "C" void msr_achievements_draw(float scale, float width, float height) {
     draw->AddText(font, body, {at.x, at.y + h.y + a.y + 2 * gap}, IM_COL32(200, 220, 235, static_cast<int>(255 * alpha)),
                   n.description.c_str(), nullptr, wrap);
     (void)height;
+}
+
+extern "C" void msr_achievements_mix(std::int16_t* stereo, int frames, float volume) {
+    int at = chime_at.load(std::memory_order_acquire);
+    if (at < 0) return;
+    const int from = at, size = static_cast<int>(chime.size());
+    for (int i = 0; i < frames && at < size; ++i, ++at) {
+        const int v = static_cast<int>(static_cast<float>(chime[static_cast<std::size_t>(at)]) * volume);
+        for (int c = 0; c < 2; ++c) stereo[2 * i + c] = static_cast<std::int16_t>(std::clamp(stereo[2 * i + c] + v, -32768, 32767));
+    }
+    int expected = from;   // (an unlock that started the chime again meanwhile wins)
+    chime_at.compare_exchange_strong(expected, at >= size ? -1 : at, std::memory_order_acq_rel);
+}
+
+extern "C" void msr_achievements_menu(float scale) {
+    // The launcher has no game: what the game's process wrote, read again every 2 s while the list is shown
+    if (!started && (loaded < 0.0 || Now() - loaded > 2.0)) Load(false);
+    struct Row {
+        std::string category, name, description, when;
+        bool done;
+    };
+    std::vector<Row> rows;
+    {
+        std::scoped_lock hold{lock};
+        for (const A::Achievement& a : list) {
+            const auto w = unlocked_when.find(a.id);
+            rows.push_back({a.category, a.name, a.description, w != unlocked_when.end() ? w->second : "", unlocked.count(a.id) != 0});
+        }
+    }
+    const auto got = std::count_if(rows.begin(), rows.end(), [](const Row& r) { return r.done; });
+    char header[96];
+    std::snprintf(header, sizeof header, "Achievement list: %d of %zu unlocked###achievementlist", static_cast<int>(got), rows.size());
+    if (!ImGui::CollapsingHeader(header)) return;
+    static int filter = 0;   // all, unlocked, locked
+    ImGui::RadioButton("All", &filter, 0);
+    ImGui::SameLine();
+    ImGui::RadioButton("Unlocked", &filter, 1);
+    ImGui::SameLine();
+    ImGui::RadioButton("Locked", &filter, 2);
+    ImFont* font = ImGui::GetFont();
+    const float size = ImGui::GetFontSize(), badge = 2.4f * size, pad = 8.f * scale;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const Row& r = rows[i];
+        if ((filter == 1 && !r.done) || (filter == 2 && r.done)) continue;
+        const float x = ImGui::GetCursorScreenPos().x, wrap = ImGui::GetContentRegionAvail().x - badge - 2.f * pad;
+        const std::string status = r.done ? "Unlocked " + r.when : "Locked";
+        const ImVec2 d = font->CalcTextSizeA(size * .85f, FLT_MAX, wrap, r.description.c_str());
+        const float tall = std::max(badge, size + d.y + size * .85f + 4.f * scale) + pad;
+        ImGui::PushID(static_cast<int>(i));
+        const float y = ImGui::GetCursorScreenPos().y;
+        ImGui::Selectable("##achievement", false, ImGuiSelectableFlags_None, {0.f, tall});   // (a stop for the D-pad)
+        ImGui::PopID();
+        auto* draw = ImGui::GetWindowDrawList();
+        const float alpha = r.done ? 1.f : .35f, tx = x + badge + 2.f * pad;
+        DrawBadge(draw, {x + pad + badge / 2.f, y + tall / 2.f}, badge * .45f, r.category, alpha);
+        draw->AddText(font, size, {tx, y + pad / 2.f},
+                      r.done ? IM_COL32(255, 255, 255, 255) : IM_COL32(150, 160, 170, 255), r.name.c_str());
+        draw->AddText(font, size * .85f, {tx, y + pad / 2.f + size + 2.f * scale}, IM_COL32(170, 190, 205, 255),
+                      r.description.c_str(), nullptr, wrap);
+        draw->AddText(font, size * .85f, {tx, y + pad / 2.f + size + d.y + 4.f * scale},
+                      r.done ? IM_COL32(90, 200, 255, 255) : IM_COL32(120, 130, 140, 255), status.c_str());
+    }
 }
