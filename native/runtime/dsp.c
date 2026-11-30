@@ -34,6 +34,7 @@
 extern int g_mute;
 
 #include "state.h"
+#include "msr/achievements.h"   /* the unlock chime (audio_cb) */
 static pthread_mutex_t D = PTHREAD_MUTEX_INITIALIZER;
 static KObject *pipe_irq[4];          /* event registered for (interrupt 2 = pipe, channel n) */
 static KObject *sem_event;            /* GetSemaphoreEventHandle */
@@ -232,6 +233,7 @@ static void audio_cb(void *u, Uint8 *stream, int len) {
         if (playing && rtail != rhead) { o[2 * i] = (int16_t)(ring[rtail % RING][0] * g); o[2 * i + 1] = (int16_t)(ring[rtail % RING][1] * g); rtail++; }
         else { if (playing) a_underruns++; o[2 * i] = o[2 * i + 1] = 0; playing = 0; }
     }
+    msr_achievements_mix(o, n, g);   /* an achievement's chime, over the game's sound (msr/achievements.cpp) */
 }
 
 void dsp_close_wav(void) {   /* also main.c, which ends without atexit on Linux */

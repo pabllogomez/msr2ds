@@ -76,6 +76,7 @@ struct PlayerSettings {
     bool discord_presence = true; ///< msr-native: Discord Rich Presence (runtime/msr/discord.cpp)
     bool achievements = false;        ///< msr-native: local achievements (runtime/msr/achievements.cpp), off by default
     bool achievement_notices = false; ///< msr-native: their notice over the game when one unlocks
+    bool achievement_sound = false;   ///< msr-native: a chime when one unlocks
     /// msr-native: 3DS mode, from the game's next start (Presentation::original). Never on by default, and no preset
     /// turns it on.
     bool original_3ds = false;

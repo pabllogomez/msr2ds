@@ -125,3 +125,6 @@ Prepare antes:
 | Bloqueio por cheat | Ligue "Unlimited missiles" e pegue um item novo | Nada desbloqueia, e o log diz `a cheat is on`. Desligue: o item já obtido desbloqueia no tick seguinte |
 | Notificações desligadas | Desligue "Achievement notices" | Desbloqueia (aparece no log e no .ini), mas sem toast |
 | Conquistas desligadas | Padrão | Nada é lido e nada é gravado |
+| Som | Ligue "Achievement sound" e desbloqueie algo | Um sino curto em duas notas, no volume do jogo (segue a opção Volume). Com `--mute`, sem som |
+| Lista no menu | Aba Game → "Achievement list: N of 30 unlocked" | Abre a lista com selo, nome, descrição e "Unlocked <data>" ou "Locked". Os filtros All, Unlocked e Locked funcionam, e o D-pad percorre a lista |
+| Lista no launcher | Abra o launcher depois de desbloquear algo no jogo | A lista mostra o que o jogo gravou em `achievements.ini` |

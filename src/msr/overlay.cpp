@@ -1601,8 +1601,13 @@ void Overlay::DrawMenu(float scale, bool appearing) {
             ImGui::BeginDisabled(!p.achievements);
             player_changed |= OnOff("##achievementnotices", &p.achievement_notices);
             ImGui::EndDisabled();
+            row("Achievement sound");
+            ImGui::BeginDisabled(!p.achievements);
+            player_changed |= OnOff("##achievementsound", &p.achievement_sound);
+            ImGui::EndDisabled();
             Note("Unlocked as you play and kept on this computer only (user/msr/achievements.ini). Nothing "
                  "unlocks while a cheat is on.");
+            msr_achievements_menu(scale);
 #endif
             if (!l.active) {   // (the launcher's is under Play)
                 original_row();
